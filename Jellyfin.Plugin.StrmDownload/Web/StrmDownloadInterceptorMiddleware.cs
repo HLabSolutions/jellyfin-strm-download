@@ -16,14 +16,14 @@ namespace Jellyfin.Plugin.StrmDownload.Web;
 /// <summary>
 /// Intercepts the native "Items/{itemId}/Download" request, before it reaches
 /// Jellyfin's own controller, and serves the remote content a .strm file
-/// points to instead of the .strm text file itself. The target URL is the one
-/// Jellyfin shows as "Path" in the media info, whatever extension or container
-/// it declares. By default the client is redirected to that URL; optionally the
-/// content is proxied through the server. This fixes downloads for every client
-/// (Jellyfin Web, mobile apps, etc.) since they all call the same native URL -
-/// no client-side changes needed. Items that are not backed by a URL, missing
-/// items and unauthenticated requests are left untouched and fall through to
-/// Jellyfin's own controller, which handles them exactly as before.
+/// points to instead of the .strm text file itself. The .strm file is read
+/// from disk on every request so the URL is always current, even if the file
+/// was updated since the last library scan. By default the client is redirected
+/// to the URL; optionally the content is proxied through the server. This fixes
+/// downloads for every client (Jellyfin Web, mobile apps, etc.) since they all
+/// call the same native URL - no client-side changes needed. Items not backed by
+/// a URL, missing items and unauthenticated requests fall through to Jellyfin's
+/// own controller, which handles them exactly as before.
 /// </summary>
 public class StrmDownloadInterceptorMiddleware
 {
@@ -101,12 +101,9 @@ public class StrmDownloadInterceptorMiddleware
                 return;
             }
 
-            // Whatever the extension of the local file, if it only holds a URL
-            // (or the item path already is a URL), that URL is the real download.
-            var remoteUri = await ResolveRemoteUriAsync(item, context.RequestAborted).ConfigureAwait(false);
+            var remoteUri = await ResolveRemoteUriAsync(item, libraryManager, context.RequestAborted).ConfigureAwait(false);
             if (remoteUri is null)
             {
-                // A regular media file: let Jellyfin's own controller handle it.
                 await _next(context).ConfigureAwait(false);
                 return;
             }
@@ -140,41 +137,76 @@ public class StrmDownloadInterceptorMiddleware
     }
 
     /// <summary>
-    /// Returns the remote URL the item points to, or <c>null</c> if the item is
-    /// a regular local media file. Mirrors what Jellyfin shows as "Path" in the
-    /// media info: the item path itself when it is a URL, otherwise the URL held
-    /// by a small local text file (a .strm file). The file extension is ignored.
+    /// Resolves the remote URL for the given item. Reads the .strm file from
+    /// disk on every call so the URL is always current (not Jellyfin's cached
+    /// copy from the last library scan). Falls back to <c>item.Path</c> when
+    /// the .strm file cannot be located on disk.
     /// </summary>
-    private static async Task<Uri?> ResolveRemoteUriAsync(BaseItem item, CancellationToken cancellationToken)
+    private static async Task<Uri?> ResolveRemoteUriAsync(
+        BaseItem item, ILibraryManager libraryManager, CancellationToken cancellationToken)
     {
+        // Always read the .strm file from disk so we use the current URL, not
+        // whatever Jellyfin cached in item.Path at the last library scan.
+        var strmPath = FindStrmFilePath(item, libraryManager);
+        if (strmPath != null)
+            return await ReadFirstHttpUriAsync(strmPath, cancellationToken).ConfigureAwait(false);
+
+        // .strm file not found on disk — fall back to item.Path.
         var path = item.Path;
         if (string.IsNullOrWhiteSpace(path))
-        {
             return null;
-        }
 
         if (TryParseHttpUri(path, out var directUri))
-        {
             return directUri;
-        }
 
         var file = new FileInfo(path);
         if (!file.Exists || file.Length == 0 || file.Length > MaxStrmFileLength)
-        {
             return null;
+
+        return await ReadFirstHttpUriAsync(path, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Finds the .strm file on disk that backs the given library item by
+    /// looking in the item's parent folder. Returns null when the file cannot
+    /// be located unambiguously (multiple .strm files with no name match).
+    /// </summary>
+    private static string? FindStrmFilePath(BaseItem item, ILibraryManager libraryManager)
+    {
+        if (item.ParentId == Guid.Empty) return null;
+        var parent = libraryManager.GetItemById(item.ParentId);
+        var folderPath = parent?.Path;
+        if (string.IsNullOrEmpty(folderPath) || !Directory.Exists(folderPath))
+            return null;
+
+        // Exact match: "Item Name.strm"
+        var byName = Path.Combine(folderPath, item.Name + ".strm");
+        if (File.Exists(byName)) return byName;
+
+        // "Item Name (Year).strm" — common for movies
+        if (item.ProductionYear.HasValue)
+        {
+            var byNameYear = Path.Combine(folderPath, $"{item.Name} ({item.ProductionYear.Value}).strm");
+            if (File.Exists(byNameYear)) return byNameYear;
         }
 
-        var content = await System.IO.File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false);
+        // Single .strm file in the folder: unambiguous (movie-per-folder layout)
+        var strms = Directory.GetFiles(folderPath, "*.strm");
+        return strms.Length == 1 ? strms[0] : null;
+    }
+
+    /// <summary>
+    /// Reads the first non-empty line of a file and parses it as an HTTP/HTTPS
+    /// URI. Returns null if no valid URL is found.
+    /// </summary>
+    private static async Task<Uri?> ReadFirstHttpUriAsync(string filePath, CancellationToken cancellationToken)
+    {
+        var content = await File.ReadAllTextAsync(filePath, cancellationToken).ConfigureAwait(false);
         foreach (var line in content.Split('\n'))
         {
             var trimmed = line.Trim();
-            if (trimmed.Length == 0)
-            {
-                continue;
-            }
-
-            // The first non-empty line is the URL, as for Jellyfin itself.
-            return TryParseHttpUri(trimmed, out var fileUri) ? fileUri : null;
+            if (trimmed.Length == 0) continue;
+            return TryParseHttpUri(trimmed, out var uri) ? uri : null;
         }
 
         return null;

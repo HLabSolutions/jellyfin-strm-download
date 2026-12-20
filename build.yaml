@@ -1,7 +1,7 @@
 ---
 name: "Strm Download"
 guid: "a7f4e6b0-3c2d-4e1a-9b8f-6d5c4b3a2f10"
-version: "1.0.4.0"
+version: "1.0.5.0"
 targetAbi: "12.0.0.0"
 framework: "net10.0"
 overview: "Rende scaricabile via il download nativo il contenuto reale puntato dai file .strm"
@@ -18,6 +18,8 @@ artifacts:
 - "meta.json"
 - "logo.png"
 changelog: >
+  - 1.0.5.0: Il plugin legge il file .strm dal disco ad ogni download (URL
+    sempre aggiornato, anche se il file e' stato modificato senza rescan).
   - 1.0.4.0: Il download nativo di un elemento .strm ora reindirizza il
     client all'URL contenuto nel file (lo stesso mostrato come Percorso nelle
     informazioni sui media), a prescindere dall'estensione; il vecchio proxy
