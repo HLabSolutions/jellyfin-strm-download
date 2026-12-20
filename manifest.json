@@ -9,6 +9,14 @@
         "imageUrl": "https://raw.githubusercontent.com/HLabSolutions/jellyfin-strm-download/master/images/logo.png",
         "versions": [
             {
+                "version": "1.0.4.0",
+                "changelog": "Il download nativo di un elemento .strm reindirizza il client all'URL contenuto nel file (lo stesso mostrato come Percorso nelle informazioni sui media), a prescindere dall'estensione; il vecchio proxy resta disponibile come opzione (impostazione del plugin). Le richieste non autenticate non vengono piu' intercettate.",
+                "targetAbi": "12.0.0.0",
+                "sourceUrl": "https://github.com/HLabSolutions/jellyfin-strm-download/releases/download/v1.0.4.0/strmdownload_1.0.4.0.zip",
+                "checksum": "b008335e2c91a5642c23c4373679e456",
+                "timestamp": "2026-12-20T22:49:48Z"
+            },
+            {
                 "version": "1.0.3.0",
                 "changelog": "Aggiunto il logo del plugin (visibile in Dashboard > Plugin e nel Catalogo).",
                 "targetAbi": "12.0.0.0",

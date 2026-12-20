@@ -27,6 +27,20 @@
                             default di Jellyfin (scarica il file .strm cos&igrave; com'&egrave;).
                         </div>
                     </div>
+                    <div class="checkboxContainer checkboxContainer-withDescription">
+                        <label>
+                            <input id="ProxyRemoteContent" type="checkbox" is="emby-checkbox" />
+                            <span>Passa il contenuto attraverso il server (proxy)</span>
+                        </label>
+                        <div class="fieldDescription checkboxFieldDescription">
+                            Se disattivata (predefinito), il client viene reindirizzato
+                            direttamente all'URL contenuto nel file .strm, lo stesso mostrato
+                            come Percorso nelle informazioni sui media: nessun consumo di banda
+                            sul server e nessuna transcodifica. Il client vede quell'URL, che
+                            pu&ograve; contenere le credenziali del provider. Se attivata, il
+                            server scarica il file e lo inoltra al client.
+                        </div>
+                    </div>
                     <div>
                         <button is="emby-button" type="submit" class="raised button-submit block emby-button">
                             <span>Salva</span>
@@ -43,6 +57,7 @@
                     Dashboard.showLoadingMsg();
                     ApiClient.getPluginConfiguration(StrmDownloadPluginId).then(function (config) {
                         document.querySelector("#EnableNativeDownloadHook").checked = config.EnableNativeDownloadHook;
+                        document.querySelector("#ProxyRemoteContent").checked = config.ProxyRemoteContent;
                         Dashboard.hideLoadingMsg();
                     });
                 });
@@ -52,6 +67,7 @@
                     Dashboard.showLoadingMsg();
                     ApiClient.getPluginConfiguration(StrmDownloadPluginId).then(function (config) {
                         config.EnableNativeDownloadHook = document.querySelector("#EnableNativeDownloadHook").checked;
+                        config.ProxyRemoteContent = document.querySelector("#ProxyRemoteContent").checked;
                         ApiClient.updatePluginConfiguration(StrmDownloadPluginId, config).then(function (result) {
                             Dashboard.processPluginConfigurationUpdateResult(result);
                         });

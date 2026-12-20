@@ -19,11 +19,16 @@ file con un errore tipo *"Downloaded file signature does not match extension"*.
 ## Cosa fa questo plugin
 
 Intercetta la richiesta di download nativa **prima** che raggiunga il
-controller di Jellyfin: se l'elemento è un file `.strm`, legge l'URL al suo
-interno e fa da proxy, scaricando il contenuto reale dal server remoto e
-inoltrandolo al client (con supporto alle richieste `Range`, per il resume).
-Per tutto il resto (elementi non-`.strm`, permessi, autenticazione) il
-comportamento nativo di Jellyfin resta invariato.
+controller di Jellyfin: se l'elemento è basato su un URL (un file `.strm`, o
+un elemento il cui percorso è già un URL), restituisce quell'URL, lo stesso
+che Jellyfin mostra come **Percorso** nelle informazioni sui media, a
+prescindere dall'estensione dichiarata o dal container rilevato. Per default
+il client riceve un redirect (`302`) verso l'URL remoto: nessun traffico sul
+server e nessuna transcodifica. In alternativa (opzione **Passa il contenuto
+attraverso il server**) il server scarica il file remoto e lo inoltra al
+client, con supporto alle richieste `Range` per il resume.
+Per tutto il resto (file locali, permessi, autenticazione) il comportamento
+nativo di Jellyfin resta invariato.
 
 Funziona per **qualsiasi client** — Jellyfin Web, app mobile (Moonfin,
 Findroid, Infuse, ecc.), Kodi — perché tutti chiamano lo stesso URL nativo;
@@ -53,15 +58,25 @@ Jellyfin, poi riavvia il server.
 
 ## Configurazione
 
-Dashboard → Plugin → **Strm Download**: un unico interruttore
-("Abilita l'intercettazione del download nativo") permette di disattivare il
-plugin senza disinstallarlo, per tornare al comportamento predefinito di
-Jellyfin in caso di problemi.
+Dashboard → Plugin → **Strm Download**:
+
+- **Abilita l'intercettazione del download nativo**: permette di disattivare
+  il plugin senza disinstallarlo, per tornare al comportamento predefinito di
+  Jellyfin in caso di problemi.
+- **Passa il contenuto attraverso il server (proxy)**: disattivata per
+  default (redirect verso l'URL remoto).
 
 ## Limitazioni note
 
-- Il proxy fa passare il file dal server (remoto → server Jellyfin → client):
-  usa banda e CPU del server, non è un semplice redirect.
+- Con il redirect, il client vede l'URL remoto, che può contenere le
+  credenziali del provider (ad esempio `.../user/password/id.mkv`): chi può
+  scaricare un elemento può leggerle. Se non va bene, attiva il proxy.
+- Con il proxy il file passa dal server (remoto → server Jellyfin → client):
+  usa banda e CPU del server. Se il server remoto risponde con un errore,
+  lo stesso codice HTTP viene restituito al client e scritto nel log di
+  Jellyfin.
+- Le richieste senza un utente autenticato non vengono intercettate e
+  ricevono la risposta nativa di Jellyfin.
 - L'intercettazione avviene molto presto nella pipeline HTTP di Jellyfin,
   prima delle eventuali restrizioni di accesso per rete/IP configurate sul
   server: per i soli download di file `.strm`, quelle restrizioni non si

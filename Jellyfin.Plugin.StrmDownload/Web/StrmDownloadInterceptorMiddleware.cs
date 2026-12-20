@@ -3,6 +3,7 @@ using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Library;
@@ -15,14 +16,23 @@ namespace Jellyfin.Plugin.StrmDownload.Web;
 /// <summary>
 /// Intercepts the native "Items/{itemId}/Download" request, before it reaches
 /// Jellyfin's own controller, and serves the remote content a .strm file
-/// points to instead of the .strm text file itself. This fixes downloads for
-/// every client (Jellyfin Web, mobile apps, etc.) since they all call the
-/// same native URL - no client-side changes needed. Non-.strm items, missing
-/// items and failed authorization are left untouched and fall through to
+/// points to instead of the .strm text file itself. The target URL is the one
+/// Jellyfin shows as "Path" in the media info, whatever extension or container
+/// it declares. By default the client is redirected to that URL; optionally the
+/// content is proxied through the server. This fixes downloads for every client
+/// (Jellyfin Web, mobile apps, etc.) since they all call the same native URL -
+/// no client-side changes needed. Items that are not backed by a URL, missing
+/// items and unauthenticated requests are left untouched and fall through to
 /// Jellyfin's own controller, which handles them exactly as before.
 /// </summary>
 public class StrmDownloadInterceptorMiddleware
 {
+    /// <summary>
+    /// A .strm file only holds a URL, so anything bigger than this is a real
+    /// media file and is never read.
+    /// </summary>
+    private const long MaxStrmFileLength = 8 * 1024;
+
     private static readonly Regex DownloadPathRegex = new(
         @"/Items/(?<id>[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12})/Download/?$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -75,26 +85,51 @@ public class StrmDownloadInterceptorMiddleware
         {
             var authInfo = await authContext.GetAuthorizationInfo(context).ConfigureAwait(false);
             var user = authInfo.User;
-
-            var item = libraryManager.GetItemById<BaseItem>(itemId, user);
-            if (item is null || !string.Equals(Path.GetExtension(item.Path), ".strm", StringComparison.OrdinalIgnoreCase))
+            if (user is null)
             {
-                // Not a .strm item (or not found): let Jellyfin's own controller
-                // handle it exactly as it always has.
+                // Not a signed-in user: this middleware runs before Jellyfin's
+                // own authentication, so never hand out the remote URL (it may
+                // embed credentials) here. Jellyfin's controller answers as usual.
                 await _next(context).ConfigureAwait(false);
                 return;
             }
 
-            var canDownload = user is not null ? item.CanDownload(user) : item.CanDownload();
-            if (!canDownload)
+            var item = libraryManager.GetItemById<BaseItem>(itemId, user);
+            if (item is null)
+            {
+                await _next(context).ConfigureAwait(false);
+                return;
+            }
+
+            // Whatever the extension of the local file, if it only holds a URL
+            // (or the item path already is a URL), that URL is the real download.
+            var remoteUri = await ResolveRemoteUriAsync(item, context.RequestAborted).ConfigureAwait(false);
+            if (remoteUri is null)
+            {
+                // A regular media file: let Jellyfin's own controller handle it.
+                await _next(context).ConfigureAwait(false);
+                return;
+            }
+
+            if (!item.CanDownload(user))
             {
                 context.Response.StatusCode = StatusCodes.Status403Forbidden;
                 return;
             }
 
-            await ProxyStrmDownloadAsync(item, context, httpClientFactory).ConfigureAwait(false);
+            if (Plugin.Instance.Configuration.ProxyRemoteContent)
+            {
+                await ProxyRemoteDownloadAsync(item, remoteUri, context, httpClientFactory).ConfigureAwait(false);
+            }
+            else
+            {
+                _logger.LogInformation("Redirecting download of item {ItemId} to remote host {Host}", itemId, remoteUri.Host);
+                context.Response.StatusCode = StatusCodes.Status302Found;
+                context.Response.Headers.Location = remoteUri.AbsoluteUri;
+                context.Response.Headers.CacheControl = "no-store";
+            }
         }
-        catch (Exception ex) when (ex is IOException or HttpRequestException or InvalidOperationException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or HttpRequestException or InvalidOperationException)
         {
             _logger.LogError(ex, "Failed to serve .strm download for item {ItemId}", itemId);
             if (!context.Response.HasStarted)
@@ -104,18 +139,63 @@ public class StrmDownloadInterceptorMiddleware
         }
     }
 
-    private async Task ProxyStrmDownloadAsync(BaseItem item, HttpContext context, IHttpClientFactory httpClientFactory)
+    /// <summary>
+    /// Returns the remote URL the item points to, or <c>null</c> if the item is
+    /// a regular local media file. Mirrors what Jellyfin shows as "Path" in the
+    /// media info: the item path itself when it is a URL, otherwise the URL held
+    /// by a small local text file (a .strm file). The file extension is ignored.
+    /// </summary>
+    private static async Task<Uri?> ResolveRemoteUriAsync(BaseItem item, CancellationToken cancellationToken)
     {
-        var cancellationToken = context.RequestAborted;
-        var strmContent = await System.IO.File.ReadAllTextAsync(item.Path, cancellationToken).ConfigureAwait(false);
-        var remoteUrl = strmContent.Trim();
-        if (!Uri.TryCreate(remoteUrl, UriKind.Absolute, out var remoteUri))
+        var path = item.Path;
+        if (string.IsNullOrWhiteSpace(path))
         {
-            _logger.LogError("The .strm file {Path} does not contain a valid absolute URL", item.Path);
-            context.Response.StatusCode = StatusCodes.Status502BadGateway;
-            return;
+            return null;
         }
 
+        if (TryParseHttpUri(path, out var directUri))
+        {
+            return directUri;
+        }
+
+        var file = new FileInfo(path);
+        if (!file.Exists || file.Length == 0 || file.Length > MaxStrmFileLength)
+        {
+            return null;
+        }
+
+        var content = await System.IO.File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false);
+        foreach (var line in content.Split('\n'))
+        {
+            var trimmed = line.Trim();
+            if (trimmed.Length == 0)
+            {
+                continue;
+            }
+
+            // The first non-empty line is the URL, as for Jellyfin itself.
+            return TryParseHttpUri(trimmed, out var fileUri) ? fileUri : null;
+        }
+
+        return null;
+    }
+
+    private static bool TryParseHttpUri(string value, out Uri uri)
+    {
+        if (Uri.TryCreate(value.Trim(), UriKind.Absolute, out var parsed)
+            && (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps))
+        {
+            uri = parsed;
+            return true;
+        }
+
+        uri = null!;
+        return false;
+    }
+
+    private async Task ProxyRemoteDownloadAsync(BaseItem item, Uri remoteUri, HttpContext context, IHttpClientFactory httpClientFactory)
+    {
+        var cancellationToken = context.RequestAborted;
         var httpClient = httpClientFactory.CreateClient();
         using var requestMessage = new HttpRequestMessage(HttpMethod.Get, remoteUri);
         if (context.Request.Headers.TryGetValue("Range", out var range))
@@ -129,6 +209,11 @@ public class StrmDownloadInterceptorMiddleware
 
         if (!responseMessage.IsSuccessStatusCode)
         {
+            _logger.LogWarning(
+                "Remote host {Host} answered {StatusCode} for the download of item {ItemId}",
+                remoteUri.Host,
+                (int)responseMessage.StatusCode,
+                item.Id);
             context.Response.StatusCode = (int)responseMessage.StatusCode;
             return;
         }

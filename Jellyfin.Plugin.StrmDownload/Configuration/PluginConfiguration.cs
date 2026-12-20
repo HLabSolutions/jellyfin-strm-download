@@ -14,4 +14,13 @@ public class PluginConfiguration : BasePluginConfiguration
     /// default behavior for all downloads, without uninstalling the plugin.
     /// </summary>
     public bool EnableNativeDownloadHook { get; set; } = true;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the remote content should be
+    /// streamed through the Jellyfin server (<c>true</c>) instead of redirecting
+    /// the client to the URL stored in the .strm file (<c>false</c>, the default).
+    /// A redirect uses no server bandwidth and no transcoding, but the client
+    /// sees the remote URL, which may embed provider credentials.
+    /// </summary>
+    public bool ProxyRemoteContent { get; set; }
 }
