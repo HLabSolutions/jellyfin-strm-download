@@ -175,6 +175,11 @@ public class StrmDownloadInterceptorMiddleware
             requestMessage.Headers.TryAddWithoutValidation("Range", (string?)range);
         }
 
+        var clientUserAgent = context.Request.Headers.UserAgent.ToString();
+        requestMessage.Headers.TryAddWithoutValidation(
+            "User-Agent",
+            string.IsNullOrEmpty(clientUserAgent) ? "Mozilla/5.0 (compatible; Jellyfin)" : clientUserAgent);
+
         using var responseMessage = await httpClient
             .SendAsync(requestMessage, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
             .ConfigureAwait(false);

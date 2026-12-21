@@ -9,6 +9,14 @@
         "imageUrl": "https://raw.githubusercontent.com/HLabSolutions/jellyfin-strm-download/master/images/logo.png",
         "versions": [
             {
+                "version": "1.0.7.3",
+                "changelog": "Forward User-Agent del client alla richiesta HTTP remota: risolve il 404 su CDN IPTV che bloccano le richieste senza User-Agent standard.",
+                "targetAbi": "12.0.0.0",
+                "sourceUrl": "https://github.com/HLabSolutions/jellyfin-strm-download/releases/download/v1.0.7.3/strmdownload_1.0.7.3.zip",
+                "checksum": "4933f3ec4e1a13335718de77ebe6fb10",
+                "timestamp": "2026-12-21T00:00:00Z"
+            },
+            {
                 "version": "1.0.7.2",
                 "changelog": "Log diagnostico dettagliato (URL in item.Path, file .strm trovato e URL contenuto, lista file nella cartella). Matching migliorato per serie TV tramite pattern S01E01.",
                 "targetAbi": "12.0.0.0",
