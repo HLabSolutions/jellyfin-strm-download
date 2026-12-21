@@ -163,7 +163,7 @@ public class StrmDownloadInterceptorMiddleware
             }
         }
 
-        _logger.LogInformation("Proxying download of item {ItemId} from {Host}", item.Id, remoteUri.Host);
+        _logger.LogInformation("StrmDownload: proxying item {ItemId} → {Url}", item.Id, remoteUri.AbsoluteUri);
 
         var httpClient = httpClientFactory.CreateClient();
         using var requestMessage = new HttpRequestMessage(HttpMethod.Get, remoteUri);

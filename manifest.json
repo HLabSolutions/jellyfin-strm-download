@@ -9,6 +9,14 @@
         "imageUrl": "https://raw.githubusercontent.com/HLabSolutions/jellyfin-strm-download/master/images/logo.png",
         "versions": [
             {
+                "version": "1.0.7.1",
+                "changelog": "Log dell'URL completo richiesto all'host remoto (visibile in Jellyfin Dashboard > Log).",
+                "targetAbi": "12.0.0.0",
+                "sourceUrl": "https://github.com/HLabSolutions/jellyfin-strm-download/releases/download/v1.0.7.1/strmdownload_1.0.7.1.zip",
+                "checksum": "d531d6f4d569d69c6b9034e728d83aa7",
+                "timestamp": "2026-12-21T00:00:00Z"
+            },
+            {
                 "version": "1.0.7.0",
                 "changelog": "Per gli elementi il cui percorso Jellyfin e' gia' un URL (es. container mov), il plugin legge il file .strm dal disco per ottenere l'URL corrente invece di usare l'URL obsoleto memorizzato nella cache da Jellyfin.",
                 "targetAbi": "12.0.0.0",
