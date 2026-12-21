@@ -15,24 +15,18 @@ namespace Jellyfin.Plugin.StrmDownload.Web;
 
 /// <summary>
 /// Intercepts the native "Items/{itemId}/Download" request, before it reaches
-/// Jellyfin's own controller, and serves the remote content a .strm file
-/// points to instead of the .strm text file itself. The .strm file is read
-/// from disk on every request so the URL is always current, even if the file
-/// was updated since the last library scan. By default the client is redirected
-/// to the URL; optionally the content is proxied through the server. This fixes
-/// downloads for every client (Jellyfin Web, mobile apps, etc.) since they all
-/// call the same native URL - no client-side changes needed. Items not backed by
-/// a URL, missing items and unauthenticated requests fall through to Jellyfin's
-/// own controller, which handles them exactly as before.
+/// Jellyfin's own controller, and proxies the remote content a .strm file
+/// points to instead of the .strm text file itself. Works for items whose
+/// path is the filesystem path of a .strm file, and for items where Jellyfin
+/// has already cached the URL in item.Path after probing the remote content
+/// (e.g. container detected as "mov"). This fixes downloads for every client
+/// (Jellyfin Web, mobile apps, etc.) since they all call the same native URL
+/// - no client-side changes needed. Items that are not backed by a remote URL,
+/// missing items and unauthenticated requests fall through to Jellyfin's own
+/// controller, which handles them exactly as before.
 /// </summary>
 public class StrmDownloadInterceptorMiddleware
 {
-    /// <summary>
-    /// A .strm file only holds a URL, so anything bigger than this is a real
-    /// media file and is never read.
-    /// </summary>
-    private const long MaxStrmFileLength = 8 * 1024;
-
     private static readonly Regex DownloadPathRegex = new(
         @"/Items/(?<id>[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12})/Download/?$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -95,14 +89,11 @@ public class StrmDownloadInterceptorMiddleware
             }
 
             var item = libraryManager.GetItemById<BaseItem>(itemId, user);
-            if (item is null)
-            {
-                await _next(context).ConfigureAwait(false);
-                return;
-            }
 
-            var remoteUri = await ResolveRemoteUriAsync(item, libraryManager, context.RequestAborted).ConfigureAwait(false);
-            if (remoteUri is null)
+            // Intercept .strm items (item.Path = filesystem path of the .strm file) and
+            // items where Jellyfin has cached the remote URL in item.Path after probing
+            // the .strm content (e.g. container detected as "mov" after playback).
+            if (item is null || !IsStrmBacked(item))
             {
                 await _next(context).ConfigureAwait(false);
                 return;
@@ -114,17 +105,7 @@ public class StrmDownloadInterceptorMiddleware
                 return;
             }
 
-            if (Plugin.Instance.Configuration.ProxyRemoteContent)
-            {
-                await ProxyRemoteDownloadAsync(item, remoteUri, context, httpClientFactory).ConfigureAwait(false);
-            }
-            else
-            {
-                _logger.LogInformation("Redirecting download of item {ItemId} to remote host {Host}", itemId, remoteUri.Host);
-                context.Response.StatusCode = StatusCodes.Status302Found;
-                context.Response.Headers.Location = remoteUri.AbsoluteUri;
-                context.Response.Headers.CacheControl = "no-store";
-            }
+            await ProxyStrmDownloadAsync(item, context, httpClientFactory).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or HttpRequestException or InvalidOperationException)
         {
@@ -137,97 +118,43 @@ public class StrmDownloadInterceptorMiddleware
     }
 
     /// <summary>
-    /// Resolves the remote URL for the given item. Reads the .strm file from
-    /// disk on every call so the URL is always current (not Jellyfin's cached
-    /// copy from the last library scan). Falls back to <c>item.Path</c> when
-    /// the .strm file cannot be located on disk.
+    /// Returns true when the item is backed by a remote URL — either because
+    /// item.Path is the filesystem path of a .strm file, or because Jellyfin
+    /// has already set item.Path to the URL after probing the remote content.
     /// </summary>
-    private static async Task<Uri?> ResolveRemoteUriAsync(
-        BaseItem item, ILibraryManager libraryManager, CancellationToken cancellationToken)
+    private static bool IsStrmBacked(BaseItem item)
     {
-        // Always read the .strm file from disk so we use the current URL, not
-        // whatever Jellyfin cached in item.Path at the last library scan.
-        var strmPath = FindStrmFilePath(item, libraryManager);
-        if (strmPath != null)
-            return await ReadFirstHttpUriAsync(strmPath, cancellationToken).ConfigureAwait(false);
-
-        // .strm file not found on disk — fall back to item.Path.
         var path = item.Path;
-        if (string.IsNullOrWhiteSpace(path))
-            return null;
-
-        if (TryParseHttpUri(path, out var directUri))
-            return directUri;
-
-        var file = new FileInfo(path);
-        if (!file.Exists || file.Length == 0 || file.Length > MaxStrmFileLength)
-            return null;
-
-        return await ReadFirstHttpUriAsync(path, cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        return string.Equals(Path.GetExtension(path), ".strm", StringComparison.OrdinalIgnoreCase)
+               || IsHttpUri(path);
     }
 
-    /// <summary>
-    /// Finds the .strm file on disk that backs the given library item by
-    /// looking in the item's parent folder. Returns null when the file cannot
-    /// be located unambiguously (multiple .strm files with no name match).
-    /// </summary>
-    private static string? FindStrmFilePath(BaseItem item, ILibraryManager libraryManager)
-    {
-        if (item.ParentId == Guid.Empty) return null;
-        var parent = libraryManager.GetItemById(item.ParentId);
-        var folderPath = parent?.Path;
-        if (string.IsNullOrEmpty(folderPath) || !Directory.Exists(folderPath))
-            return null;
-
-        // Exact match: "Item Name.strm"
-        var byName = Path.Combine(folderPath, item.Name + ".strm");
-        if (File.Exists(byName)) return byName;
-
-        // "Item Name (Year).strm" — common for movies
-        if (item.ProductionYear.HasValue)
-        {
-            var byNameYear = Path.Combine(folderPath, $"{item.Name} ({item.ProductionYear.Value}).strm");
-            if (File.Exists(byNameYear)) return byNameYear;
-        }
-
-        // Single .strm file in the folder: unambiguous (movie-per-folder layout)
-        var strms = Directory.GetFiles(folderPath, "*.strm");
-        return strms.Length == 1 ? strms[0] : null;
-    }
-
-    /// <summary>
-    /// Reads the first non-empty line of a file and parses it as an HTTP/HTTPS
-    /// URI. Returns null if no valid URL is found.
-    /// </summary>
-    private static async Task<Uri?> ReadFirstHttpUriAsync(string filePath, CancellationToken cancellationToken)
-    {
-        var content = await File.ReadAllTextAsync(filePath, cancellationToken).ConfigureAwait(false);
-        foreach (var line in content.Split('\n'))
-        {
-            var trimmed = line.Trim();
-            if (trimmed.Length == 0) continue;
-            return TryParseHttpUri(trimmed, out var uri) ? uri : null;
-        }
-
-        return null;
-    }
-
-    private static bool TryParseHttpUri(string value, out Uri uri)
-    {
-        if (Uri.TryCreate(value.Trim(), UriKind.Absolute, out var parsed)
-            && (parsed.Scheme == Uri.UriSchemeHttp || parsed.Scheme == Uri.UriSchemeHttps))
-        {
-            uri = parsed;
-            return true;
-        }
-
-        uri = null!;
-        return false;
-    }
-
-    private async Task ProxyRemoteDownloadAsync(BaseItem item, Uri remoteUri, HttpContext context, IHttpClientFactory httpClientFactory)
+    private async Task ProxyStrmDownloadAsync(BaseItem item, HttpContext context, IHttpClientFactory httpClientFactory)
     {
         var cancellationToken = context.RequestAborted;
+
+        // Resolve the remote URL: use item.Path directly if it is already a URL
+        // (Jellyfin set it after probing the .strm content), otherwise read it
+        // from the .strm file on disk.
+        Uri remoteUri;
+        if (IsHttpUri(item.Path))
+        {
+            Uri.TryCreate(item.Path, UriKind.Absolute, out remoteUri!);
+        }
+        else
+        {
+            var strmContent = await File.ReadAllTextAsync(item.Path, cancellationToken).ConfigureAwait(false);
+            if (!Uri.TryCreate(strmContent.Trim(), UriKind.Absolute, out remoteUri!))
+            {
+                _logger.LogError("The .strm file {Path} does not contain a valid absolute URL", item.Path);
+                context.Response.StatusCode = StatusCodes.Status502BadGateway;
+                return;
+            }
+        }
+
+        _logger.LogInformation("Proxying download of item {ItemId} from {Host}", item.Id, remoteUri.Host);
+
         var httpClient = httpClientFactory.CreateClient();
         using var requestMessage = new HttpRequestMessage(HttpMethod.Get, remoteUri);
         if (context.Request.Headers.TryGetValue("Range", out var range))
@@ -272,6 +199,10 @@ public class StrmDownloadInterceptorMiddleware
         await using var remoteStream = await responseMessage.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         await remoteStream.CopyToAsync(response.Body, cancellationToken).ConfigureAwait(false);
     }
+
+    private static bool IsHttpUri(string value)
+        => value.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+           || value.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
 
     private static string BuildDownloadFilename(BaseItem item, Uri remoteUri)
     {

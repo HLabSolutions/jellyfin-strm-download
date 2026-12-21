@@ -9,6 +9,14 @@
         "imageUrl": "https://raw.githubusercontent.com/HLabSolutions/jellyfin-strm-download/master/images/logo.png",
         "versions": [
             {
+                "version": "1.0.6.0",
+                "changelog": "Ritorno al proxy diretto (come 1.0.3.0); esteso anche agli elementi il cui percorso Jellyfin e' gia' un URL (es. container mov dopo il refresh dei metadati). Rimossa l'opzione redirect.",
+                "targetAbi": "12.0.0.0",
+                "sourceUrl": "https://github.com/HLabSolutions/jellyfin-strm-download/releases/download/v1.0.6.0/strmdownload_1.0.6.0.zip",
+                "checksum": "000cccc3befcb69420aa519a3e4f2fc0",
+                "timestamp": "2026-12-21T00:00:00Z"
+            },
+            {
                 "version": "1.0.5.0",
                 "changelog": "Il plugin legge il file .strm dal disco ad ogni download (URL sempre aggiornato, anche se il file e' stato modificato senza rescan della libreria).",
                 "targetAbi": "12.0.0.0",
