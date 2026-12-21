@@ -14,16 +14,16 @@ using Microsoft.Extensions.Logging;
 namespace Jellyfin.Plugin.StrmDownload.Web;
 
 /// <summary>
-/// Intercepts the native "Items/{itemId}/Download" request, before it reaches
-/// Jellyfin's own controller, and proxies the remote content a .strm file
-/// points to instead of the .strm text file itself. Works for items whose
-/// path is the filesystem path of a .strm file, and for items where Jellyfin
-/// has already cached the URL in item.Path after probing the remote content
-/// (e.g. container detected as "mov"). This fixes downloads for every client
-/// (Jellyfin Web, mobile apps, etc.) since they all call the same native URL
-/// - no client-side changes needed. Items that are not backed by a remote URL,
-/// missing items and unauthenticated requests fall through to Jellyfin's own
-/// controller, which handles them exactly as before.
+/// Intercepts the native "Items/{itemId}/Download" request and proxies the
+/// remote content. Handles two cases:
+/// 1. item.Path is the filesystem path of a .strm file — reads the file and
+///    uses the URL it contains (original 1.0.3.x behavior).
+/// 2. item.Path is an HTTP/HTTPS URL (Jellyfin cached it after probing the
+///    .strm content) — looks up the .strm file in the item's parent folder
+///    and reads the current URL from disk, so changes to .strm files are
+///    picked up without a library rescan.
+/// Non-URL items, missing items and unauthenticated requests fall through to
+/// Jellyfin's own controller unchanged.
 /// </summary>
 public class StrmDownloadInterceptorMiddleware
 {
@@ -37,8 +37,6 @@ public class StrmDownloadInterceptorMiddleware
     /// <summary>
     /// Initializes a new instance of the <see cref="StrmDownloadInterceptorMiddleware"/> class.
     /// </summary>
-    /// <param name="next">The next middleware in the pipeline.</param>
-    /// <param name="logger">Instance of the <see cref="ILogger{StrmDownloadInterceptorMiddleware}"/> interface.</param>
     public StrmDownloadInterceptorMiddleware(RequestDelegate next, ILogger<StrmDownloadInterceptorMiddleware> logger)
     {
         _next = next;
@@ -46,14 +44,8 @@ public class StrmDownloadInterceptorMiddleware
     }
 
     /// <summary>
-    /// Invokes the middleware. Extra parameters are resolved per-request from
-    /// the DI container, as is standard for ASP.NET Core middleware.
+    /// Invokes the middleware. Extra parameters are resolved per-request from DI.
     /// </summary>
-    /// <param name="context">The current HTTP context.</param>
-    /// <param name="libraryManager">Instance of the <see cref="ILibraryManager"/> interface.</param>
-    /// <param name="authContext">Instance of the <see cref="IAuthorizationContext"/> interface.</param>
-    /// <param name="httpClientFactory">Instance of the <see cref="IHttpClientFactory"/> interface.</param>
-    /// <returns>A task representing the asynchronous operation.</returns>
     public async Task InvokeAsync(
         HttpContext context,
         ILibraryManager libraryManager,
@@ -81,18 +73,11 @@ public class StrmDownloadInterceptorMiddleware
             var user = authInfo.User;
             if (user is null)
             {
-                // Not a signed-in user: this middleware runs before Jellyfin's
-                // own authentication, so never hand out the remote URL (it may
-                // embed credentials) here. Jellyfin's controller answers as usual.
                 await _next(context).ConfigureAwait(false);
                 return;
             }
 
             var item = libraryManager.GetItemById<BaseItem>(itemId, user);
-
-            // Intercept .strm items (item.Path = filesystem path of the .strm file) and
-            // items where Jellyfin has cached the remote URL in item.Path after probing
-            // the .strm content (e.g. container detected as "mov" after playback).
             if (item is null || !IsStrmBacked(item))
             {
                 await _next(context).ConfigureAwait(false);
@@ -105,7 +90,7 @@ public class StrmDownloadInterceptorMiddleware
                 return;
             }
 
-            await ProxyStrmDownloadAsync(item, context, httpClientFactory).ConfigureAwait(false);
+            await ProxyStrmDownloadAsync(item, libraryManager, context, httpClientFactory).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or HttpRequestException or InvalidOperationException)
         {
@@ -120,7 +105,7 @@ public class StrmDownloadInterceptorMiddleware
     /// <summary>
     /// Returns true when the item is backed by a remote URL — either because
     /// item.Path is the filesystem path of a .strm file, or because Jellyfin
-    /// has already set item.Path to the URL after probing the remote content.
+    /// cached the URL in item.Path after probing the remote content.
     /// </summary>
     private static bool IsStrmBacked(BaseItem item)
     {
@@ -130,20 +115,45 @@ public class StrmDownloadInterceptorMiddleware
                || IsHttpUri(path);
     }
 
-    private async Task ProxyStrmDownloadAsync(BaseItem item, HttpContext context, IHttpClientFactory httpClientFactory)
+    private async Task ProxyStrmDownloadAsync(
+        BaseItem item,
+        ILibraryManager libraryManager,
+        HttpContext context,
+        IHttpClientFactory httpClientFactory)
     {
         var cancellationToken = context.RequestAborted;
-
-        // Resolve the remote URL: use item.Path directly if it is already a URL
-        // (Jellyfin set it after probing the .strm content), otherwise read it
-        // from the .strm file on disk.
         Uri remoteUri;
+
         if (IsHttpUri(item.Path))
         {
-            Uri.TryCreate(item.Path, UriKind.Absolute, out remoteUri!);
+            // item.Path is the URL Jellyfin cached after probing — it may differ from
+            // what the .strm file on disk currently contains (e.g. CDN URL changed).
+            // Try to find and read the .strm file for the current URL.
+            var strmPath = FindStrmFilePath(item, libraryManager);
+            string? url = null;
+            if (strmPath != null)
+            {
+                url = (await File.ReadAllTextAsync(strmPath, cancellationToken).ConfigureAwait(false)).Trim();
+                _logger.LogInformation(
+                    "StrmDownload: item {ItemId} — using URL from .strm file {StrmPath}", item.Id, strmPath);
+            }
+            else
+            {
+                _logger.LogWarning(
+                    "StrmDownload: item {ItemId} — .strm file not found in parent folder, using cached item.Path", item.Id);
+            }
+
+            if (!Uri.TryCreate(url ?? item.Path, UriKind.Absolute, out remoteUri!))
+            {
+                _logger.LogError("Could not parse remote URL for item {ItemId}", item.Id);
+                context.Response.StatusCode = StatusCodes.Status502BadGateway;
+                return;
+            }
         }
         else
         {
+            // item.Path is the filesystem path of the .strm file — read it directly
+            // (original 1.0.3.x behavior).
             var strmContent = await File.ReadAllTextAsync(item.Path, cancellationToken).ConfigureAwait(false);
             if (!Uri.TryCreate(strmContent.Trim(), UriKind.Absolute, out remoteUri!))
             {
@@ -169,7 +179,7 @@ public class StrmDownloadInterceptorMiddleware
         if (!responseMessage.IsSuccessStatusCode)
         {
             _logger.LogWarning(
-                "Remote host {Host} answered {StatusCode} for the download of item {ItemId}",
+                "Remote host {Host} answered {StatusCode} for item {ItemId}",
                 remoteUri.Host,
                 (int)responseMessage.StatusCode,
                 item.Id);
@@ -198,6 +208,36 @@ public class StrmDownloadInterceptorMiddleware
 
         await using var remoteStream = await responseMessage.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         await remoteStream.CopyToAsync(response.Body, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Locates the .strm file on disk that backs the given library item by
+    /// searching the item's parent folder. Returns null when the file cannot
+    /// be found unambiguously.
+    /// </summary>
+    private static string? FindStrmFilePath(BaseItem item, ILibraryManager libraryManager)
+    {
+        if (item.ParentId == Guid.Empty) return null;
+
+        var parent = libraryManager.GetItemById(item.ParentId);
+        var folderPath = parent?.Path;
+        if (string.IsNullOrEmpty(folderPath) || !Directory.Exists(folderPath))
+            return null;
+
+        // "Item Name.strm"
+        var byName = Path.Combine(folderPath, item.Name + ".strm");
+        if (File.Exists(byName)) return byName;
+
+        // "Item Name (Year).strm" — common for movies
+        if (item.ProductionYear.HasValue)
+        {
+            var byNameYear = Path.Combine(folderPath, $"{item.Name} ({item.ProductionYear.Value}).strm");
+            if (File.Exists(byNameYear)) return byNameYear;
+        }
+
+        // Single .strm file in the folder: unambiguous (one-movie-per-folder layout)
+        var strms = Directory.GetFiles(folderPath, "*.strm");
+        return strms.Length == 1 ? strms[0] : null;
     }
 
     private static bool IsHttpUri(string value)

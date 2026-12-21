@@ -1,7 +1,7 @@
 ---
 name: "Strm Download"
 guid: "a7f4e6b0-3c2d-4e1a-9b8f-6d5c4b3a2f10"
-version: "1.0.6.0"
+version: "1.0.7.0"
 targetAbi: "12.0.0.0"
 framework: "net10.0"
 overview: "Rende scaricabile via il download nativo il contenuto reale puntato dai file .strm"
@@ -18,6 +18,10 @@ artifacts:
 - "meta.json"
 - "logo.png"
 changelog: >
+  - 1.0.7.0: Per gli elementi il cui percorso Jellyfin e' gia' un URL
+    (es. container mov), il plugin legge il file .strm dal disco per
+    ottenere l'URL corrente invece di usare l'URL obsoleto memorizzato
+    nella cache da Jellyfin.
   - 1.0.6.0: Ritorno al proxy diretto (come 1.0.3.0); esteso anche agli
     elementi il cui percorso Jellyfin e' gia' un URL (es. container mov dopo
     il refresh dei metadati). Rimossa l opzione redirect.
