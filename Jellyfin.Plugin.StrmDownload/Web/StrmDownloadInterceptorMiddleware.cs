@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text.RegularExpressions;
@@ -129,18 +130,20 @@ public class StrmDownloadInterceptorMiddleware
             // item.Path is the URL Jellyfin cached after probing — it may differ from
             // what the .strm file on disk currently contains (e.g. CDN URL changed).
             // Try to find and read the .strm file for the current URL.
+            _logger.LogInformation(
+                "StrmDownload: item {ItemId} name={Name} — item.Path is URL: {ItemPath}", item.Id, item.Name, item.Path);
             var strmPath = FindStrmFilePath(item, libraryManager);
             string? url = null;
             if (strmPath != null)
             {
                 url = (await File.ReadAllTextAsync(strmPath, cancellationToken).ConfigureAwait(false)).Trim();
                 _logger.LogInformation(
-                    "StrmDownload: item {ItemId} — using URL from .strm file {StrmPath}", item.Id, strmPath);
+                    "StrmDownload: item {ItemId} — .strm found at {StrmPath}, URL in file: {Url}", item.Id, strmPath, url);
             }
             else
             {
                 _logger.LogWarning(
-                    "StrmDownload: item {ItemId} — .strm file not found in parent folder, using cached item.Path", item.Id);
+                    "StrmDownload: item {ItemId} — .strm not found on disk, falling back to cached item.Path: {ItemPath}", item.Id, item.Path);
             }
 
             if (!Uri.TryCreate(url ?? item.Path, UriKind.Absolute, out remoteUri!))
@@ -210,21 +213,28 @@ public class StrmDownloadInterceptorMiddleware
         await remoteStream.CopyToAsync(response.Body, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Locates the .strm file on disk that backs the given library item by
-    /// searching the item's parent folder. Returns null when the file cannot
-    /// be found unambiguously.
-    /// </summary>
-    private static string? FindStrmFilePath(BaseItem item, ILibraryManager libraryManager)
+    private string? FindStrmFilePath(BaseItem item, ILibraryManager libraryManager)
     {
-        if (item.ParentId == Guid.Empty) return null;
+        if (item.ParentId == Guid.Empty)
+        {
+            _logger.LogWarning("StrmDownload: item {ItemId} has no parent", item.Id);
+            return null;
+        }
 
         var parent = libraryManager.GetItemById(item.ParentId);
         var folderPath = parent?.Path;
-        if (string.IsNullOrEmpty(folderPath) || !Directory.Exists(folderPath))
+        if (string.IsNullOrEmpty(folderPath))
+        {
+            _logger.LogWarning("StrmDownload: parent {ParentId} of item {ItemId} has no path", item.ParentId, item.Id);
             return null;
+        }
+        if (!Directory.Exists(folderPath))
+        {
+            _logger.LogWarning("StrmDownload: folder {FolderPath} does not exist for item {ItemId}", folderPath, item.Id);
+            return null;
+        }
 
-        // "Item Name.strm"
+        // Exact name match
         var byName = Path.Combine(folderPath, item.Name + ".strm");
         if (File.Exists(byName)) return byName;
 
@@ -235,9 +245,42 @@ public class StrmDownloadInterceptorMiddleware
             if (File.Exists(byNameYear)) return byNameYear;
         }
 
-        // Single .strm file in the folder: unambiguous (one-movie-per-folder layout)
         var strms = Directory.GetFiles(folderPath, "*.strm");
-        return strms.Length == 1 ? strms[0] : null;
+        _logger.LogInformation(
+            "StrmDownload: {Count} .strm in {FolderPath}: [{Files}]",
+            strms.Length,
+            folderPath,
+            string.Join(", ", strms.Select(Path.GetFileName)));
+
+        if (strms.Length == 1) return strms[0];
+
+        // TV series: match by S{season}E{episode} pattern
+        if (item.ParentIndexNumber.HasValue && item.IndexNumber.HasValue)
+        {
+            var sePattern = $"S{item.ParentIndexNumber.Value:D2}E{item.IndexNumber.Value:D2}";
+            var bySe = Array.Find(strms, f =>
+                Path.GetFileNameWithoutExtension(f).Contains(sePattern, StringComparison.OrdinalIgnoreCase));
+            if (bySe != null)
+            {
+                _logger.LogInformation("StrmDownload: matched {Pattern} → {File}", sePattern, Path.GetFileName(bySe));
+                return bySe;
+            }
+        }
+
+        // Partial name match (filename contains item.Name or vice versa)
+        var byPartial = Array.Find(strms, f =>
+            Path.GetFileNameWithoutExtension(f).Contains(item.Name, StringComparison.OrdinalIgnoreCase)
+            || item.Name.Contains(Path.GetFileNameWithoutExtension(f), StringComparison.OrdinalIgnoreCase));
+        if (byPartial != null)
+        {
+            _logger.LogInformation("StrmDownload: partial name match → {File}", Path.GetFileName(byPartial));
+            return byPartial;
+        }
+
+        _logger.LogWarning(
+            "StrmDownload: no .strm match for item {ItemId} name={Name} in {FolderPath}",
+            item.Id, item.Name, folderPath);
+        return null;
     }
 
     private static bool IsHttpUri(string value)

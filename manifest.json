@@ -9,6 +9,14 @@
         "imageUrl": "https://raw.githubusercontent.com/HLabSolutions/jellyfin-strm-download/master/images/logo.png",
         "versions": [
             {
+                "version": "1.0.7.2",
+                "changelog": "Log diagnostico dettagliato (URL in item.Path, file .strm trovato e URL contenuto, lista file nella cartella). Matching migliorato per serie TV tramite pattern S01E01.",
+                "targetAbi": "12.0.0.0",
+                "sourceUrl": "https://github.com/HLabSolutions/jellyfin-strm-download/releases/download/v1.0.7.2/strmdownload_1.0.7.2.zip",
+                "checksum": "10c58ab3c88b7bb6a23f0056807bd5cd",
+                "timestamp": "2026-12-21T00:00:00Z"
+            },
+            {
                 "version": "1.0.7.1",
                 "changelog": "Log dell'URL completo richiesto all'host remoto (visibile in Jellyfin Dashboard > Log).",
                 "targetAbi": "12.0.0.0",
